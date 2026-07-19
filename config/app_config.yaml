@@ -1,0 +1,78 @@
+# Kafka
+kafka:
+  bootstrap_servers: "hadp.kafka-bootstrap.ctbcbank.com:9094"
+  topic_black: "hadp-badflag-01-mrr-s"
+  topic_efm_request: "hadp-efmtransfertxn-01-mrr-s"
+  topic_efm_confirm: "hadp-efmtransfertxn-02-mrr-s"
+  topic_efm_result: "hadp-efmtransfertxn-03-mrr-s"
+  topic_liveinference: "hadp-liveinference-01-mrr-s"
+  group_id: "hadp-efmtransfertxn-03-mrr-s-zuser"
+  username: "z00063424"
+  password: "Cmajor03"
+  
+  starting_offsets: "latest"
+
+# S3
+s3:
+  endpoint_url: "https://shadpobjsvsp01.ctbcbank.com:9879"
+  region_name:  "us-east-1"
+  aws_access_key_id: ""
+  aws_secret_access_key: ""
+
+  buckets: 
+    coe-temp-ml: "coe-temp-ml"
+    coe-temp-riskrating: "coe-temp-riskrating"
+    dp-bns-mcif: "dp-bns-mcif"
+    prod: ""
+  
+  paths:
+    kafka_raw_black:          "kafka_raw_badflag_01"
+    kafka_raw_efm_request:    "kafka_raw_efmtransfertxn_01"
+    kafka_raw_efm_confirm:    "kafka_raw_efmtransfertxn_02"
+    kafka_raw_efm_result:     "kafka_raw_efmtransfertxn_03"
+    kafka_parsed_black:       "kafka_parsed_badflag_01"
+    kafka_parsed_efm_request: "kafka_parsed_efmtransfertxn_01"
+    kafka_parsed_efm_confirm: "kafka_parsed_efmtransfertxn_02"
+    kafka_parsed_efm_result:  "kafka_parsed_efmtransfertxn_03"
+    kafka_dlq_black:          "kafka_dlq_badflag_01"
+    kafka_dlq_efm_request:    "kafka_dlq_efmtransfertxn_01"
+    kafka_dlq_efm_confirm:    "kafka_dlq_efmtransfertxn_02"
+    kafka_dlq_efm_result:     "kafka_dlq_efmtransfertxn_03"
+    kafka_monitor_black:      "kafka_monitor_badflag_01"
+    kafka_monitor_efm_request: "kafka_monitor_efmtransfertxn_01"
+    kafka_monitor_efm_confirm: "kafka_monitor_efmtransfertxn_02"
+    kafka_monitor_efm_result:  "kafka_monitor_efmtransfertxn_03"
+    realtime_features:  "live_inference_realtime_features"
+    batch_features:     "stc_live_inference_vasp"
+    dirty_accounts:     "live_inference_dirty_accounts"
+    batch_features_acct_list:     "stc_live_inference_vasp_account_list"
+    features_vector:    "live_inference_feature_vector"
+    
+    ind250_score_account: "ind250a_score_account_v2"
+    crypto_acct_rule: "crypto_acct_rule_current"
+    sta_black_list: "sta_black_list"
+    nv_dp_unify_acct: "nv_dp_unify_acct"
+    bns_deposit: "bns_deposit"
+
+  checkpoints:
+    checkpoints_kafka_raw_black: "checkpoints/kafka_raw_badflag_01"
+    checkpoints_kafka_raw_efm_request: "checkpoints/kafka_raw_efmtransfertxn_01"
+    checkpoints_kafka_raw_efm_confirm: "checkpoints/kafka_raw_efmtransfertxn_02"
+    checkpoints_kafka_raw_efm_result: "checkpoints/kafka_raw_efmtransfertxn_03"
+    checkpoints_realtime_features: "checkpoints/realtime_features"
+    checkpoints_kafka_liveinference: "checkpoints/kafka_liveinference_liveinference"
+
+  executor:
+    max_collect: 50000
+    thread_executor: 16
+
+local:
+  log_dirty_accounts:  "log_dirty_accounts"
+  pipeline_stage: "pipeline_stage"
+  kafka_cursor: "kafka_cursor"
+
+
+spark:
+  trigger_interval: "5 minutes"
+  max_records_per_cycle: 50000
+  max_batch_retries: 3

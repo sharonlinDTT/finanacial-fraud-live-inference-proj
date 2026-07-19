@@ -1,0 +1,58 @@
+version: "2026-07-12"
+
+# Each pattern is evaluated independently; a user matching ANY pattern is output.
+# Within a pattern, all conditions must be satisfied (AND logic).
+#
+# Supported operators: gt, gte, lt, lte, eq, in
+
+patterns:
+  - name: vasp_pattern_1
+    description: "近30天轉帳至VASP次數>=3且警示分>=19"
+    reason: "SW與虛幣交易異常"
+    conditions:
+      crypto_txn_cnt_30d:
+        gte: 3
+      ind250_score:
+        in: ["19A", "19B", "19C", "20"]
+      has_ao_membership:
+        eq: "0"
+      is_sb_account:
+        eq: "0"
+      is_unified_account:
+        eq: "0"
+      is_time_deposit:
+        eq: "0"
+      is_demand_deposit:
+        eq: "0"
+      has_restriction_release:
+        eq: "0"
+      is_preparatory_account:
+        eq: "0"
+      is_virtual_account:
+        eq: "0"
+    
+
+  - name: vasp_pattern_2
+    description: "近30天轉帳至VASP金額>=200,000且警示分>=19"
+    reason: "SZ與虛幣交易異常"
+    conditions:
+      txn_amt_sum_30d:
+        gte: 200000
+      ind250_score:
+        in: ["19A", "19B", "19C", "20"]
+      has_ao_membership:
+        eq: "0"
+      is_sb_account:
+        eq: "0"
+      is_unified_account:
+        eq: "0"
+      is_time_deposit:
+        eq: "0"
+      is_demand_deposit:
+        eq: "0"
+      has_restriction_release:
+        eq: "0"
+      is_preparatory_account:
+        eq: "0"
+      is_virtual_account:
+        eq: "0"
