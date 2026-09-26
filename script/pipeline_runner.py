@@ -8,6 +8,7 @@ import json
 import logging
 import sys
 import time
+from pyspark.sql import DataFrame
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -23,7 +24,7 @@ from jobs.dirty_account_job import (
 from jobs.inference_job import (
     make_process_batch as make_inference_process,
 )
-from jobs.raw_lander_job import make_process_batch as make_raw_lander_process
+from src.raw_lander import parse_and_land
 from jobs.real_features_job import make_process_batch as make_rt_features_process
 from src.config import get_max_records_per_cycle, load_config, s3_path, now_tw
 from src.kafka_offsets import (
@@ -41,13 +42,11 @@ from src.progress import (
     read_kafka_cursor,
     write_kafka_cursor,
 )
+from feature.acct_feature import get_industry_code
 from src.spark_session import create_spark_from_config
 from src.schemas import EFM_RESULT_SCHEMA, DIRTY_ACCOUNTS_SCHEMA
 
 logger = logging.getLogger(__name__)
-
-# 只決定多久跑一輪、epoch_id 怎麼編號
-CYCLE_SECONDS = 300
 
 
 @contextlib.contextmanager
@@ -126,6 +125,70 @@ def resolve_starting_offsets(
     return offsets
 
 
+def _make_job1_process(
+    cfg: dict,
+    topic,
+    schema,
+    raw_kafka_path: str,
+    parsed_path: str,
+    dlq_path: str,
+    kafka_monitor_path: str,
+    run_date=None,
+):
+    max_batch_retries = cfg["spark"]["max_batch_retries"]
+    failure_count = 1
+
+    def process_batch(raw_df: DataFrame, epoch_id: int):
+        nonlocal failure_count
+
+        if raw_df.rdd.isEmpty():
+            return "empty"
+
+        today = run_date or now_tw().strftime("%Y-%m-%d")
+
+        try:
+            parse_and_land(
+                raw_df,
+                topic=topic,
+                schema=schema,
+                epoch_id=epoch_id,
+                raw_kafka_path=raw_kafka_path,
+                parsed_path=parsed_path,
+                dlq_path=dlq_path,
+                kafka_monitor_path=kafka_monitor_path,
+                today=today,
+            )
+            logger.info("epoch %d: raw landing done for as_of_date=%s", epoch_id, today)
+            return "completed"
+
+        except Exception as exc:
+            if failure_count < max_batch_retries:
+                logger.error(
+                    "epoch %d: unhandled exception (attempt %d/%d) — re-raising so "
+                    "Spark does NOT advance the checkpoint and retries this batch: %s",
+                    epoch_id,
+                    failure_count,
+                    max_batch_retries,
+                    exc,
+                    exc_info=True,
+                )
+                failure_count += 1
+                raise
+
+            logger.error(
+                "epoch %d: unhandled exception — exceeded %d retries, permanently "
+                "skipping this batch (DATA LOSS: this Kafka offset range will not be "
+                "reprocessed — manual investigation required): %s",
+                epoch_id,
+                max_batch_retries,
+                exc,
+                exc_info=True,
+            )
+            return "skipped"
+
+    return process_batch
+
+
 def run_cycle(
     spark,
     cfg: dict,
@@ -133,6 +196,7 @@ def run_cycle(
     starting_offsets: dict[int, int],
     pattern_config_holder: dict,
     dedup_holder: dict,
+    industry_code_holder: DataFrame,
     today: str,
 ) -> dict[int, int]:
     """
@@ -190,7 +254,7 @@ def run_cycle(
     with _timed("kafka_read", epoch_id):
         raw_df = read_kafka_by_offset(spark, cfg, topic, starting_json, ending_json)
 
-    if raw_df.isEmpty():
+    if raw_df.rdd.isEmpty():
         logger.info(
             "epoch %d: offset 區間 %s -> %s 內沒有訊息",
             epoch_id,
@@ -202,7 +266,8 @@ def run_cycle(
     t_job1_start = time.time()
     try:
         with _timed("job1_raw_lander", epoch_id):
-            job1_status = make_raw_lander_process(
+            job1_status = _make_job1_process(
+                cfg,
                 topic,
                 EFM_RESULT_SCHEMA,
                 raw_kafka_path,
@@ -233,9 +298,12 @@ def run_cycle(
 
     # 讀回 Job 1 剛寫的 parquet
     with _timed("s3_read_back", epoch_id):
-        txn_df = spark.read.parquet(
-            s3_path(cfg, paths["kafka_parsed_efm_result"], f"as_of_date={today}")
-        ).cache()
+        try:
+            txn_df = spark.read.parquet(
+                s3_path(cfg, paths["kafka_parsed_efm_result"], f"as_of_date={today}")
+            ).cache()
+        except Exception:
+            return ending_offsets
 
     if txn_df.rdd.isEmpty():
         logger.warning(
@@ -248,13 +316,6 @@ def run_cycle(
         return ending_offsets
 
     # Job 2 + 3: 各自建 process function，thread 並行
-    rt_process = make_rt_features_process(spark, cfg, run_date=today)(txn_df, epoch_id)
-
-    txn_df = txn_df.filter(F.col("epoch_id") == epoch_id)
-    da_process = make_dirty_account_process(spark, cfg, run_date=today)(
-        txn_df, epoch_id
-    )
-
     job_status = {"job2": None, "job3": None}
 
     def _run_job2():
@@ -267,7 +328,9 @@ def run_cycle(
             return
         try:
             with _timed("job2_realtime_features", epoch_id):
-                status = rt_process
+                status = make_rt_features_process(spark, cfg, run_date=today)(
+                    txn_df, epoch_id
+                )
             job_status["job2"] = status
             if status == "completed":
                 dedup_holder["job2_done"] = True
@@ -290,7 +353,10 @@ def run_cycle(
             return
         try:
             with _timed("job3_dirty_account", epoch_id):
-                status = da_process
+                txn_df_target = txn_df.filter(F.col("epoch_id") == epoch_id)
+                status = make_dirty_account_process(spark, cfg, run_date=today)(
+                    txn_df_target, epoch_id
+                )
             job_status["job3"] = status
             if status == "completed":
                 dedup_holder["job3_done"] = True
@@ -334,7 +400,7 @@ def run_cycle(
 
     with _timed("job4_inference", epoch_id):
         job_status = make_inference_process(
-            spark, cfg, pattern_config_holder, run_date=today
+            spark, cfg, pattern_config_holder, industry_code_holder, run_date=today
         )(dirty_accounts_df, epoch_id)
     mark_stage_status(local_stage_dir, today, epoch_id, "job4_inference", "completed")
 
@@ -364,6 +430,7 @@ def main(run_date=None):
 
     cfg = load_config()
     spark = create_spark_from_config("PipelineRunner", cfg)
+    cycle_second = cfg["spark"]["cycle_second"]
     local_cursor_dir = cfg["local"]["kafka_cursor"]
     topic = cfg["kafka"]["topic_efm_result"]
     local_stage_dir = cfg["local"]["pipeline_stage"]
@@ -374,9 +441,11 @@ def main(run_date=None):
 
     dedup_holder: dict = {"starting_key": None, "job2_done": False, "job3_done": False}
 
+    industry_code_holder = get_industry_code(spark).cache()
+
     while True:
         now_ms = int(now_tw().timestamp() * 1000)
-        epoch_id = now_ms // (CYCLE_SECONDS * 1000)
+        epoch_id = now_ms // (cycle_second * 1000)
         today = run_date or now_tw().strftime("%Y-%m-%d")
 
         mark_batch_cycle_started(local_stage_dir, epoch_id, now_ms, now_ms, today)
@@ -390,6 +459,7 @@ def main(run_date=None):
                 starting_offsets,
                 pattern_config_holder,
                 dedup_holder,
+                industry_code_holder,
                 today,
             )
             # cursor 只有在整輪成功後才前進
@@ -397,16 +467,28 @@ def main(run_date=None):
             logger.info(f"starting offset:{starting_offsets}")
             logger.info(f"ending offset:{ending_offsets}")
             starting_offsets = ending_offsets
-            mark_batch_cycle_completed(local_stage_dir, epoch_id, now_ms, now_ms, today)
+
+            mark_batch_cycle_completed(
+                local_stage_dir,
+                epoch_id,
+                now_ms,
+                int(now_tw().timestamp() * 1000),
+                today,
+            )
         except Exception as e:
             mark_batch_cycle_failed(
-                local_stage_dir, epoch_id, now_ms, now_ms, today, str(e)
+                local_stage_dir,
+                epoch_id,
+                now_ms,
+                int(now_tw().timestamp() * 1000),
+                today,
+                str(e),
             )
             logger.error("cycle epoch=%d failed: %s", epoch_id, e, exc_info=True)
             # cursor 沒有前進：下一輪會用同一組 starting_offsets 重跑整輪
 
         cycle_elapsed = time.time() - cycle_start
-        sleep_sec = max(0, CYCLE_SECONDS - cycle_elapsed)
+        sleep_sec = max(0, cycle_second - cycle_elapsed)
         logger.info(
             "epoch %d cycle total=%.2fs — sleeping %.1fs until next cycle",
             epoch_id,
