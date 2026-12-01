@@ -10,7 +10,7 @@ import sys
 import time
 from pyspark.sql import DataFrame
 from concurrent.futures import ThreadPoolExecutor, wait
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
@@ -297,13 +297,25 @@ def run_cycle(
         )
 
     # 讀回 Job 1 剛寫的 parquet
+    # as_of_date 依 DATATIME（UTC）切分，台灣時間 00:00–08:00 的交易會落在前一天的 partition，
+    # 因此讀昨天 + 今天兩個 partition（partition 不存在不會報錯）
+    yesterday = (
+        datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)
+    ).strftime("%Y-%m-%d")
     with _timed("s3_read_back", epoch_id):
         try:
-            txn_df = spark.read.parquet(
-                s3_path(cfg, paths["kafka_parsed_efm_result"], f"as_of_date={today}")
-            ).cache()
+            txn_df = (
+                spark.read.parquet(s3_path(cfg, paths["kafka_parsed_efm_result"]))
+                .filter(F.col("as_of_date").isin(yesterday, today))
+                .cache()
+            )
         except Exception:
-            return ending_offsets
+            logger.error(
+                "epoch %d: 讀回 kafka_parsed_efm_result 失敗 — 本輪不前進 cursor",
+                epoch_id,
+                exc_info=True,
+            )
+            raise
 
     if txn_df.rdd.isEmpty():
         logger.warning(
